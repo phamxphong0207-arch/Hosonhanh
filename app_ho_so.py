@@ -13,7 +13,7 @@ from typing import List, Optional
 
 import streamlit as st
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 from PIL import Image, ImageOps
 from pydantic import BaseModel
 from reportlab.lib.pagesizes import A4
@@ -24,7 +24,9 @@ st.set_page_config(page_title="Shinhan Finance - Master 6 Portal", page_icon="�
 
 AI_MAX_WIDTH = 800
 COMPANY_MAX_WIDTH = 1200
-TIMEOUT_MS = 45000
+TIMEOUT_MS = 90000
+MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
+RETRY_CODES = {429, 500, 502, 503, 504}
 
 # Các mục tài liệu (mỗi mục thành 1 file PDF đính kèm mail)
 DANH_MUC = ["1. CCCD", "2. Ảnh chụp KH", "3. Lương", "4. Map", "5. VNEID", "6. VSSID", "7. Khác"]
@@ -176,13 +178,22 @@ def extract(key: str, model: str, company_img: Optional[bytes], images: List[byt
     parts += [types.Part.from_bytes(data=b, mime_type="image/jpeg") for b in images]
     prompt = PROMPT_BASE + (PROMPT_COMPANY if company_img else PROMPT_NO_COMPANY)
     client = make_client(key)
-    resp = client.models.generate_content(
-        model=model,
-        contents=parts + [prompt],
-        config=types.GenerateContentConfig(
-            temperature=0.1, response_mime_type="application/json", response_schema=HoSo),
-    )
-    return resp.parsed or HoSo.model_validate_json(resp.text)
+    cfg = types.GenerateContentConfig(
+        temperature=0.1, response_mime_type="application/json", response_schema=HoSo)
+    # Thử model đã chọn -> model còn lại -> thử lại model đã chọn (khi Google quá tải / hết thời gian)
+    order = [model] + [m for m in MODELS if m != model] + [model]
+    last = None
+    for i, m in enumerate(order):
+        try:
+            resp = client.models.generate_content(model=m, contents=parts + [prompt], config=cfg)
+            return resp.parsed or HoSo.model_validate_json(resp.text)
+        except errors.APIError as e:
+            last = e
+            if getattr(e, "code", 0) not in RETRY_CODES:
+                raise
+            st.write(f"⚠️ {m} lỗi {e.code}, đang thử lại...")
+            time.sleep(2 * (i + 1))
+    raise last
 
 
 TEMPLATE = """TEAM: {team_name}
@@ -232,39 +243,6 @@ def send_mail(subject: str, body: str, attachments: list):
         server.quit()
 
 
-# ----------------------------- Ảnh minh họa (tuỳ chọn) -----------------------------
-GUIDE = [
-    ("cong_ty", "🏢", "Ảnh công ty"), ("cccd_truoc", "🪪", "CCCD mặt trước"),
-    ("cccd_sau", "🪪", "CCCD mặt sau"), ("vneid_cn", "📱", "VNeID cá nhân"),
-    ("vneid_cutru", "📱", "VNeID cư trú"),
-]
-
-
-def find_guide_image(key: str) -> Optional[str]:
-    base = os.path.dirname(os.path.abspath(__file__))
-    for folder in (os.path.join(base, "guide"), base):
-        for ext in ("jpg", "jpeg", "png", "JPG", "JPEG", "PNG"):
-            p = os.path.join(folder, f"{key}.{ext}")
-            if os.path.exists(p):
-                return p
-    return None
-
-
-def render_guide():
-    with st.expander("📋 Xem ảnh mẫu: chụp những màn hình nào?"):
-        for i in range(0, len(GUIDE), 3):
-            cols = st.columns(3)
-            for col, (key, icon, title) in zip(cols, GUIDE[i:i + 3]):
-                with col:
-                    p = find_guide_image(key)
-                    if p:
-                        st.image(p, use_container_width=True)
-                    else:
-                        st.markdown(f"<div style='text-align:center;font-size:34px'>{icon}</div>",
-                                    unsafe_allow_html=True)
-                    st.caption(title)
-
-
 # ----------------------------- Giao diện -----------------------------
 with st.sidebar:
     st.header("Cấu hình")
@@ -280,8 +258,6 @@ else:
     st.title("🔹 SHINHAN FINANCE")
 st.subheader("TEAM MASTER 6 - CỔNG NHẬP HỒ SƠ ONLINE")
 
-render_guide()
-
 st.write("### 1. Thông tin bổ sung")
 ten_nv = st.text_input("👤 Tên nhân viên (NV):", value="Nguyễn Văn Cường")
 song_ho_khau = st.checkbox("🏠 Khách hàng đang sống tại địa chỉ hộ khẩu", value=True,
@@ -290,36 +266,65 @@ dia_chi_nhap = ""
 if not song_ho_khau:
     dia_chi_nhap = st.text_input("📍 Địa chỉ hiện tại của khách:",
                                  placeholder="Số nhà, thôn/phố, xã/phường, tỉnh/thành")
-ten_kh_nhap = st.text_input("Họ tên khách hàng (để trống nếu muốn AI tự đọc từ CCCD):")
+ten_kh_nhap = st.text_input("Họ tên khách hàng (để trống nếu có ảnh CCCD/VNEID để AI tự đọc):")
 c1, c2 = st.columns(2)
 sdt_tc = c1.text_input("SĐT Tham chiếu")
 nhu_cau = c2.text_input("Nhu cầu vay")
 luong = st.text_input("Thu nhập/Lương (ghi đè nếu cần)")
 
 st.write("### 2. Ảnh hồ sơ")
-st.info("💡 Trên điện thoại có thể chọn ảnh từ album hoặc chụp trực tiếp bằng máy ảnh.")
+st.info("💡 Trên điện thoại có thể chọn ảnh từ album hoặc chụp trực tiếp bằng máy ảnh. "
+        "Ảnh CCCD (mục 1) và VNEID (mục 5) không bắt buộc: có thì AI đọc thông tin, không có thì chỉ gửi PDF.")
+danh_stt = st.checkbox("🔢 Đánh số thứ tự (STT) vào tên file khi gửi", value=True,
+                       help="Ví dụ: 1_NGUYEN_VAN_A_CCCD.pdf. STT là số của mục (1-8).")
 file_storage = {}
-cty = st.file_uploader("🏢 Thông tin công ty (trang tra cứu thuế: tên + MST + Địa chỉ Thuế)",
+ten_tuy_chinh = {}
+
+
+def muc_label(muc: str) -> str:
+    return muc.split(".", 1)[-1].strip()
+
+
+def pdf_filename(muc: str, ho_ten: str) -> str:
+    """STT_TenKhach_TenMuc.pdf (STT là số của mục; tên mục có thể được người dùng đổi)."""
+    custom = safe_name(ten_tuy_chinh.get(muc, "")) if ten_tuy_chinh.get(muc, "").strip() else ""
+    label = custom or safe_name(muc_label(muc))
+    stt = muc.split(".", 1)[0].strip()
+    prefix = f"{stt}_" if danh_stt else ""
+    return f"{prefix}{safe_name(ho_ten)}_{label}.pdf"
+
+
+
+def rename_box(muc: str):
+    """Ô đổi tên file (luôn hiển thị) + xem trước tên file sẽ gửi."""
+    ten_tuy_chinh[muc] = st.text_input(
+        "✏️ Đổi tên file (bỏ trống = tên mặc định)", key=f"ten_{muc}", placeholder=muc_label(muc))
+    st.caption("📎 Tên file gửi đi: " + pdf_filename(muc, ten_kh_nhap.strip() or "TenKhach"))
+
+
+cty = st.file_uploader("🏢 8. Thông tin công ty (trang tra cứu thuế: tên + MST + Địa chỉ Thuế)",
                        type=["png", "jpg", "jpeg"], accept_multiple_files=False, key="cty")
 file_storage[MUC_CONG_TY] = [cty] if cty else []
+rename_box(MUC_CONG_TY)
 for muc in DANH_MUC:
     file_storage[muc] = st.file_uploader(
         f"Tải lên hoặc chụp ảnh cho: {muc}", type=["png", "jpg", "jpeg"],
         accept_multiple_files=True, key=muc) or []
+    rename_box(muc)
 
 run = st.button("🚀 TRÍCH XUẤT & GỬI MAIL")
 
 
 def do_send(text: str, ho_ten: str):
     """Tạo PDF từng mục + file txt rồi gửi mail."""
-    name = safe_name(ho_ten)
     attachments = []
     with st.spinner("Đang nén ảnh, tạo PDF và gửi mail..."):
-        for muc, files in file_storage.items():
+        for muc in DANH_MUC + [MUC_CONG_TY]:
+            files = file_storage.get(muc)
             if files:
                 pdf = build_pdf([f.getvalue() for f in files])
-                attachments.append((f"{name}_{safe_name(muc.split('.', 1)[-1])}.pdf", pdf, "pdf"))
-        attachments.append((f"{name}_ThongTin.txt", text.encode("utf-8"), "plain"))
+                attachments.append((pdf_filename(muc, ho_ten), pdf, "pdf"))
+        attachments.append((f"{safe_name(ho_ten)}_ThongTin.txt", text.encode("utf-8"), "plain"))
         try:
             send_mail(f"Hồ sơ {ho_ten}", text, attachments)
             st.success(f"🎉 Đã gửi hồ sơ khách hàng {ho_ten} kèm {len(attachments) - 1} file PDF.")
@@ -330,34 +335,40 @@ def do_send(text: str, ho_ten: str):
 send_now = False
 if run:
     ai_files = [f for m in MUC_AI for f in file_storage[m]][:6]
-    if not ai_files:
-        st.warning("⚠️ Vui lòng tải ảnh CCCD (mục 1) và VNEID (mục 5) để AI đọc thông tin.")
-    elif not api_key:
-        st.error("Chưa có Gemini API Key (đặt GEMINI_API_KEY trong Secrets hoặc nhập ở thanh bên).")
+    if not any(file_storage.values()):
+        st.warning("⚠️ Vui lòng tải lên ít nhất 1 ảnh hồ sơ.")
     elif not ten_nv.strip():
         st.warning("⚠️ Vui lòng nhập tên nhân viên (NV).")
-    elif not song_ho_khau and not dia_chi_nhap.strip():
+    elif not ai_files and not ten_kh_nhap.strip():
+        st.warning("⚠️ Không có ảnh CCCD/VNEID để AI đọc: vui lòng nhập họ tên khách hàng.")
+    elif ai_files and not api_key:
+        st.error("Chưa có Gemini API Key (đặt GEMINI_API_KEY trong Secrets hoặc nhập ở thanh bên).")
+    elif ai_files and not song_ho_khau and not dia_chi_nhap.strip():
         st.warning("⚠️ Khách không sống tại hộ khẩu: vui lòng nhập địa chỉ hiện tại.")
     else:
-        with st.status("Đang xử lý...", expanded=True) as status:
-            try:
-                t0 = time.time()
-                imgs = [to_jpeg(f.getvalue(), AI_MAX_WIDTH, 85, by_width=True) for f in ai_files]
-                comp = to_jpeg(cty.getvalue(), COMPANY_MAX_WIDTH, 85, by_width=True) if cty else None
-                st.write(f"Bước 1: Nén ảnh - {time.time() - t0:.2f}s")
-                t1 = time.time()
-                hs = extract(api_key, model, comp, imgs)
-                st.write(f"Bước 2: Gemini ({model}) - {time.time() - t1:.2f}s")
-                if not comp:
-                    st.warning("Chưa có ảnh công ty: tên công ty, MST, địa chỉ công ty sẽ để trống.")
-                status.update(label=f"Trích xuất xong trong {time.time() - t0:.2f}s", state="complete")
-            except Exception as e:
-                status.update(label="Lỗi", state="error")
-                st.exception(e)
-                st.stop()
+        hs = HoSo()
+        if ai_files:
+            with st.status("Đang xử lý...", expanded=True) as status:
+                try:
+                    t0 = time.time()
+                    imgs = [to_jpeg(f.getvalue(), AI_MAX_WIDTH, 85, by_width=True) for f in ai_files]
+                    comp = to_jpeg(cty.getvalue(), COMPANY_MAX_WIDTH, 85, by_width=True) if cty else None
+                    st.write(f"Bước 1: Nén ảnh - {time.time() - t0:.2f}s")
+                    t1 = time.time()
+                    hs = extract(api_key, model, comp, imgs)
+                    st.write(f"Bước 2: Gemini ({model}) - {time.time() - t1:.2f}s")
+                    if not comp:
+                        st.warning("Chưa có ảnh công ty: tên công ty, MST, địa chỉ công ty sẽ để trống.")
+                    status.update(label=f"Trích xuất xong trong {time.time() - t0:.2f}s", state="complete")
+                except Exception as e:
+                    status.update(label="Lỗi", state="error")
+                    st.exception(e)
+                    st.stop()
+            if not hs.dia_chi_ho_khau:
+                st.warning("Không đọc được Nơi thường trú từ ảnh VNeID: kiểm tra đã tải ảnh VNeID (mục 5) chưa.")
+        else:
+            st.info("Không có ảnh CCCD/VNEID: chỉ gửi các file PDF kèm thông tin nhập tay.")
         ho_ten = ten_kh_nhap.strip() or hs.ho_ten or "KhachHang"
-        if not hs.dia_chi_ho_khau:
-            st.warning("Không đọc được Nơi thường trú từ ảnh VNeID: kiểm tra đã tải ảnh VNeID (mục 5) chưa.")
         if song_ho_khau:  # sống tại hộ khẩu: địa chỉ hiện tại = địa chỉ hộ khẩu
             dia_chi_ht = hs.dia_chi_ho_khau or hs.dia_chi_hien_tai
         else:
