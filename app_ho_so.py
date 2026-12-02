@@ -542,6 +542,9 @@ for muc in DANH_MUC:
         accept_multiple_files=True, key=muc) or []
     rename_box(muc)
 
+ghi_chu = st.text_area("📝 Ghi chú gửi kèm trong mail (tuỳ chọn):", key="ghi_chu", height=110,
+                       placeholder="Ví dụ: khách đẹp")
+
 run = st.button("🚀 TRÍCH XUẤT & GỬI MAIL")
 
 
@@ -556,7 +559,10 @@ def do_send(text: str, ho_ten: str, cccd: str = "", nv: str = ""):
                 attachments.append((pdf_filename(muc, ho_ten), pdf, "pdf"))
         attachments.append((f"{safe_name(ho_ten)}_ThongTin.txt", text.encode("utf-8"), "plain"))
         try:
-            send_mail(f"Hồ sơ {ho_ten}", text, attachments)
+            body = text
+            if ghi_chu.strip():  # ghi chú chỉ nằm trong nội dung mail, file .txt giữ nguyên mẫu
+                body += "\n\n========================\nGHI CHÚ:\n========================\n" + ghi_chu.strip()
+            send_mail(f"Hồ sơ {ho_ten}", body, attachments)
         except Exception as e:
             st.error(f"❌ Gửi mail thất bại: {e}")
             return
