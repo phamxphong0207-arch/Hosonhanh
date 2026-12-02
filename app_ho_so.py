@@ -1,7 +1,9 @@
+import hashlib
 import io
 import os
 import re
 import smtplib
+import sqlite3
 import time
 import unicodedata
 from email import encoders
@@ -9,6 +11,8 @@ from email.header import Header
 from email.mime.base import MIMEBase
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from collections import Counter
+from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
 import streamlit as st
@@ -243,6 +247,221 @@ def send_mail(subject: str, body: str, attachments: list):
         server.quit()
 
 
+# ----------------------------- Lưu APP & bảng xếp hạng -----------------------------
+NHAN_VIEN = ["Hiệu", "Nhài", "Hà", "Linh", "Trang", "Ngọc"]
+VN_TZ = timezone(timedelta(hours=7))
+APP_SALT = get_secret("APP_SALT", "master6-app")
+APP_HEADER = ["month", "cccd_hash", "cccd_last4", "staff", "time"]
+
+
+def now_vn() -> datetime:
+    return datetime.now(VN_TZ)
+
+
+def cccd_digits(s: str) -> str:
+    return re.sub(r"\D", "", s or "")
+
+
+def chuan_hoa_ten(s: str) -> str:
+    return " ".join(s.split()).title()
+
+
+class SqliteStore:
+    """Lưu cục bộ. Trên Streamlit Cloud file này mất khi app khởi động lại."""
+    kind = "sqlite"
+    error = ""
+
+    def __init__(self):
+        self.path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bxh_app.sqlite3")
+        with sqlite3.connect(self.path) as c:
+            c.execute("CREATE TABLE IF NOT EXISTS apps(month TEXT, cccd_hash TEXT, cccd_last4 TEXT, "
+                      "staff TEXT, time TEXT, PRIMARY KEY(month, cccd_hash))")
+            c.execute("CREATE TABLE IF NOT EXISTS adjust(month TEXT, staff TEXT, delta INTEGER, "
+                      "reason TEXT, time TEXT)")
+
+    def add(self, month, h, last4, staff, ts):
+        with sqlite3.connect(self.path) as c:
+            row = c.execute("SELECT staff FROM apps WHERE month=? AND cccd_hash=?", (month, h)).fetchone()
+            if row:
+                return False, row[0]
+            c.execute("INSERT INTO apps VALUES(?,?,?,?,?)", (month, h, last4, staff, ts))
+        return True, staff
+
+    def rows(self):
+        with sqlite3.connect(self.path) as c:
+            return [{"month": r[0], "staff": r[1]} for r in c.execute("SELECT month, staff FROM apps")]
+
+    def add_adjust(self, month, staff, delta, reason, ts):
+        with sqlite3.connect(self.path) as c:
+            c.execute("INSERT INTO adjust VALUES(?,?,?,?,?)", (month, staff, int(delta), reason, ts))
+
+    def adjusts(self):
+        with sqlite3.connect(self.path) as c:
+            return [{"month": r[0], "staff": r[1], "delta": r[2], "reason": r[3], "time": r[4]}
+                    for r in c.execute("SELECT month, staff, delta, reason, time FROM adjust")]
+
+
+class SheetsStore:
+    """Lưu lâu dài vào Google Sheets (cần gspread + service account trong Secrets)."""
+    kind = "sheets"
+    error = ""
+
+    def __init__(self):
+        import gspread
+        from google.oauth2.service_account import Credentials
+        creds = Credentials.from_service_account_info(
+            dict(st.secrets["gcp_service_account"]),
+            scopes=["https://www.googleapis.com/auth/spreadsheets"])
+        sh = gspread.authorize(creds).open_by_key(get_secret("GSHEET_ID"))
+        try:
+            self.ws = sh.worksheet("apps")
+        except gspread.WorksheetNotFound:
+            self.ws = sh.add_worksheet("apps", rows=1000, cols=len(APP_HEADER))
+            self.ws.append_row(APP_HEADER)
+        try:
+            self.wa = sh.worksheet("dieu_chinh")
+        except gspread.WorksheetNotFound:
+            self.wa = sh.add_worksheet("dieu_chinh", rows=500, cols=5)
+            self.wa.append_row(["month", "staff", "delta", "reason", "time"])
+
+    def _data(self):
+        return [r for r in self.ws.get_all_values() if len(r) >= 4 and r[0] != "month"]
+
+    def add(self, month, h, last4, staff, ts):
+        for r in self._data():
+            if r[0] == month and r[1] == h:
+                return False, r[3]
+        self.ws.append_row([month, h, last4, staff, ts], value_input_option="RAW")
+        return True, staff
+
+    def rows(self):
+        return [{"month": r[0], "staff": r[3]} for r in self._data()]
+
+    def add_adjust(self, month, staff, delta, reason, ts):
+        self.wa.append_row([month, staff, int(delta), reason, ts], value_input_option="RAW")
+
+    def adjusts(self):
+        out = []
+        for r in self.wa.get_all_values():
+            if len(r) >= 5 and r[0] != "month":
+                try:
+                    out.append({"month": r[0], "staff": r[1], "delta": int(r[2]), "reason": r[3], "time": r[4]})
+                except ValueError:
+                    pass
+        return out
+
+
+@st.cache_resource(show_spinner=False)
+def get_store():
+    err = ""
+    try:
+        if get_secret("GSHEET_ID") and "gcp_service_account" in st.secrets:
+            return SheetsStore()
+    except Exception as e:  # noqa
+        err = str(e)
+    store = SqliteStore()
+    store.error = err
+    return store
+
+
+def ghi_nhan_app(cccd: str, staff: str):
+    """1 CCCD = 1 APP trong tháng (người gửi đầu tiên được tính). Chỉ lưu mã băm + 4 số cuối."""
+    if len(cccd) != 12:
+        st.warning("⚠️ Chưa tính APP: không có số CCCD hợp lệ (12 số). "
+                   "Lần sau hãy tải ảnh CCCD hoặc nhập số CCCD ở mục 1.")
+        return
+    h = hashlib.sha256((APP_SALT + cccd).encode()).hexdigest()
+    t = now_vn()
+    try:
+        new, owner = get_store().add(t.strftime("%Y-%m"), h, cccd[-4:], staff, t.isoformat(timespec="seconds"))
+    except Exception as e:  # noqa
+        st.error(f"❌ Không lưu được APP: {e}")
+        return
+    if new:
+        st.success(f"✅ Đã tính 1 APP cho {staff} (CCCD ***{cccd[-4:]}) tháng {t.strftime('%m/%Y')}.")
+    else:
+        st.info(f"CCCD ***{cccd[-4:]} đã được tính APP tháng này cho {owner}, không cộng thêm.")
+
+
+def render_admin(month: str, adjs: list, pd):
+    """Chỉnh số APP bằng bản ghi điều chỉnh (+/-) có lý do; dữ liệu gốc không bị sửa."""
+    with st.expander("🔧 Quản trị: chỉnh số APP (cần mật khẩu)"):
+        admin_pw = get_secret("ADMIN_PASSWORD")
+        if not admin_pw:
+            st.info("Chưa đặt ADMIN_PASSWORD trong Secrets nên chức năng chỉnh sửa đang tắt.")
+            return
+        if st.text_input("Mật khẩu quản trị", type="password", key="adm_pw") != admin_pw:
+            return
+        msg = st.session_state.pop("adm_msg", "")
+        if msg:
+            st.success(msg)
+        c1, c2 = st.columns(2)
+        nv = c1.selectbox("Nhân viên", NHAN_VIEN, key="adm_nv")
+        nv2 = c2.text_input("Hoặc tên khác", key="adm_nv2")
+        delta = st.number_input("Điều chỉnh (+ cộng, - trừ)", value=0, step=1, key="adm_delta")
+        reason = st.text_input("Lý do (bắt buộc)", key="adm_reason")
+        if st.button("Lưu điều chỉnh", key="adm_btn"):
+            staff = chuan_hoa_ten(nv2) if nv2.strip() else nv
+            if int(delta) == 0 or not reason.strip():
+                st.warning("Cần nhập số điều chỉnh khác 0 và lý do.")
+            else:
+                try:
+                    get_store().add_adjust(month, staff, int(delta), reason.strip(),
+                                           now_vn().isoformat(timespec="seconds"))
+                    st.session_state["adm_msg"] = (f"Đã điều chỉnh {int(delta):+d} APP cho {staff} "
+                                                   f"tháng {month[5:]}/{month[:4]}.")
+                    st.rerun()
+                except Exception as e:  # noqa
+                    st.error(f"Không lưu được điều chỉnh: {e}")
+        if adjs:
+            st.write("Lịch sử điều chỉnh của tháng này:")
+            st.dataframe(pd.DataFrame(adjs)[["time", "staff", "delta", "reason"]]
+                         .rename(columns={"time": "Thời gian", "staff": "Nhân viên",
+                                          "delta": "Điều chỉnh", "reason": "Lý do"}),
+                         hide_index=True, use_container_width=True)
+
+
+def render_bxh():
+    import pandas as pd
+    st.divider()
+    st.write("### 🏆 Bảng xếp hạng APP")
+    store = get_store()
+    if store.kind == "sqlite":
+        st.caption("⚠️ Đang lưu cục bộ: trên Streamlit Cloud dữ liệu sẽ mất khi app khởi động lại. "
+                   "Cấu hình Google Sheets để lưu lâu dài.")
+    if store.error:
+        st.warning(f"Không kết nối được Google Sheets: {store.error}")
+    try:
+        rows = store.rows()
+    except Exception as e:  # noqa
+        st.error(f"Không đọc được dữ liệu APP: {e}")
+        return
+    cur = now_vn().strftime("%Y-%m")
+    months = sorted({r["month"] for r in rows} | {cur}, reverse=True)
+    month = st.selectbox("Tháng", months, format_func=lambda m: f"{m[5:]}/{m[:4]}")
+    counts = Counter(r["staff"] for r in rows if r["month"] == month)
+    try:
+        adjs = [a for a in store.adjusts() if a["month"] == month]
+    except Exception as e:  # noqa
+        adjs = []
+        st.warning(f"Không đọc được điều chỉnh: {e}")
+    for a in adjs:
+        counts[a["staff"]] += a["delta"]
+    for n in NHAN_VIEN:
+        counts.setdefault(n, 0)
+    counts = {k: max(0, v) for k, v in counts.items()}
+    df = pd.DataFrame(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])), columns=["Nhân viên", "Số APP"])
+    df["Hạng"] = df["Số APP"].rank(method="min", ascending=False).astype(int)
+    medal = {1: "🥇", 2: "🥈", 3: "🥉"}
+    df["Hạng"] = df.apply(lambda r: (medal.get(r["Hạng"], "") + " " + str(r["Hạng"])).strip()
+                          if r["Số APP"] > 0 else str(r["Hạng"]), axis=1)
+    st.dataframe(df[["Hạng", "Nhân viên", "Số APP"]], hide_index=True, use_container_width=True)
+    st.bar_chart(df.set_index("Nhân viên")["Số APP"])
+    st.caption(f"Tổng {int(df['Số APP'].sum())} APP trong tháng {month[5:]}/{month[:4]} "
+               f"(1 CCCD = 1 APP/tháng, đã gồm {len(adjs)} lần điều chỉnh).")
+    render_admin(month, adjs, pd)
+
+
 # ----------------------------- Giao diện -----------------------------
 with st.sidebar:
     st.header("Cấu hình")
@@ -259,7 +478,17 @@ else:
 st.subheader("TEAM MASTER 6 - CỔNG NHẬP HỒ SƠ ONLINE")
 
 st.write("### 1. Thông tin bổ sung")
-ten_nv = st.text_input("👤 Tên nhân viên (NV):", value="Nguyễn Văn Cường")
+st.write("👤 **Nhân viên (NV):**")
+if hasattr(st, "pills"):
+    nv_chon = st.pills("Chọn nhân viên", NHAN_VIEN, selection_mode="single",
+                       label_visibility="collapsed", key="nv_pills")
+else:
+    nv_chon = st.radio("Chọn nhân viên", NHAN_VIEN, index=None, horizontal=True,
+                       label_visibility="collapsed", key="nv_pills")
+nv_khac = st.text_input("Hoặc nhập tên khác:", key="nv_khac", placeholder="Tên nhân viên khác")
+ten_nv = chuan_hoa_ten(nv_khac) if nv_khac.strip() else (nv_chon or "")
+if ten_nv:
+    st.caption(f"Đang chọn: **{ten_nv}**")
 song_ho_khau = st.checkbox("🏠 Khách hàng đang sống tại địa chỉ hộ khẩu", value=True,
                            help="Tích: địa chỉ hiện tại = địa chỉ hộ khẩu. Bỏ tích: nhập địa chỉ hiện tại bên dưới.")
 dia_chi_nhap = ""
@@ -267,6 +496,7 @@ if not song_ho_khau:
     dia_chi_nhap = st.text_input("📍 Địa chỉ hiện tại của khách:",
                                  placeholder="Số nhà, thôn/phố, xã/phường, tỉnh/thành")
 ten_kh_nhap = st.text_input("Họ tên khách hàng (để trống nếu có ảnh CCCD/VNEID để AI tự đọc):")
+cccd_nhap = st.text_input("Số CCCD (chỉ cần nhập nếu không tải ảnh CCCD/VNEID; dùng để tính APP):")
 c1, c2 = st.columns(2)
 sdt_tc = c1.text_input("SĐT Tham chiếu")
 nhu_cau = c2.text_input("Nhu cầu vay")
@@ -315,7 +545,7 @@ for muc in DANH_MUC:
 run = st.button("🚀 TRÍCH XUẤT & GỬI MAIL")
 
 
-def do_send(text: str, ho_ten: str):
+def do_send(text: str, ho_ten: str, cccd: str = "", nv: str = ""):
     """Tạo PDF từng mục + file txt rồi gửi mail."""
     attachments = []
     with st.spinner("Đang nén ảnh, tạo PDF và gửi mail..."):
@@ -327,9 +557,11 @@ def do_send(text: str, ho_ten: str):
         attachments.append((f"{safe_name(ho_ten)}_ThongTin.txt", text.encode("utf-8"), "plain"))
         try:
             send_mail(f"Hồ sơ {ho_ten}", text, attachments)
-            st.success(f"🎉 Đã gửi hồ sơ khách hàng {ho_ten} kèm {len(attachments) - 1} file PDF.")
         except Exception as e:
             st.error(f"❌ Gửi mail thất bại: {e}")
+            return
+    st.success(f"🎉 Đã gửi hồ sơ khách hàng {ho_ten} kèm {len(attachments) - 1} file PDF.")
+    ghi_nhan_app(cccd, nv)  # chỉ tính APP sau khi gửi mail thành công
 
 
 send_now = False
@@ -338,7 +570,7 @@ if run:
     if not any(file_storage.values()):
         st.warning("⚠️ Vui lòng tải lên ít nhất 1 ảnh hồ sơ.")
     elif not ten_nv.strip():
-        st.warning("⚠️ Vui lòng nhập tên nhân viên (NV).")
+        st.warning("⚠️ Vui lòng chọn hoặc nhập tên nhân viên (NV).")
     elif not ai_files and not ten_kh_nhap.strip():
         st.warning("⚠️ Không có ảnh CCCD/VNEID để AI đọc: vui lòng nhập họ tên khách hàng.")
     elif ai_files and not api_key:
@@ -380,7 +612,8 @@ if run:
             dia_chi_ho_khau=hs.dia_chi_ho_khau, ten_cong_ty=hs.ten_cong_ty,
             mst_cong_ty=hs.mst_cong_ty, dia_chi_cong_ty=hs.dia_chi_cong_ty,
             sdt_tham_chieu=sdt_tc, thu_nhap_luong=luong, nhu_cau_vay=nhu_cau, ten_nv=ten_nv)
-        st.session_state["draft"] = {"text": text, "ho_ten": ho_ten, "id": time.time()}
+        cccd = cccd_digits(cccd_nhap) or cccd_digits(hs.so_cccd)
+        st.session_state["draft"] = {"text": text, "ho_ten": ho_ten, "cccd": cccd, "nv": ten_nv, "id": time.time()}
         send_now = auto_send
 
 draft = st.session_state.get("draft")
@@ -389,6 +622,8 @@ if draft:
     edited = st.text_area("Nội dung (có thể sửa trước khi gửi):", value=draft["text"],
                           height=420, key=f"txt_{draft['id']}")
     if send_now:
-        do_send(draft["text"], draft["ho_ten"])
+        do_send(draft["text"], draft["ho_ten"], draft["cccd"], draft["nv"])
     elif st.button("📧 Gửi mail với nội dung trên"):
-        do_send(edited, draft["ho_ten"])
+        do_send(edited, draft["ho_ten"], draft["cccd"], draft["nv"])
+
+render_bxh()
