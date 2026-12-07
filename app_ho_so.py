@@ -540,8 +540,6 @@ nhu_cau = c2.text_input("Nhu cầu vay")
 luong = st.text_input("Thu nhập/Lương (ghi đè nếu cần)")
 
 st.write("### 2. Ảnh hồ sơ")
-st.info("💡 Trên điện thoại có thể chọn ảnh từ album hoặc chụp trực tiếp bằng máy ảnh. "
-        "Ảnh CCCD (mục 1) và VNEID (mục 5) không bắt buộc: có thì AI đọc thông tin, không có thì chỉ gửi PDF.")
 danh_stt = st.checkbox("🔢 Đánh số thứ tự (STT) vào tên file khi gửi", value=True,
                        help="Ví dụ: 1_NGUYEN_VAN_A_CCCD.pdf. STT là số của mục (1-8).")
 file_storage = {}
