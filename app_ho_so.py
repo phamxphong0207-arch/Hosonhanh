@@ -248,7 +248,7 @@ def send_mail(subject: str, body: str, attachments: list):
 
 
 # ----------------------------- Lưu APP & bảng xếp hạng -----------------------------
-NHAN_VIEN = ["Hiệu", "Nhài", "Hà", "Linh", "Trang", "Ngọc"]
+NHAN_VIEN = ["Hiệu", "NhaiNhai", "Hà", "Linh", "Trang", "Ngọc"]
 VN_TZ = timezone(timedelta(hours=7))
 APP_SALT = get_secret("APP_SALT", "master6-app")
 APP_HEADER = ["month", "cccd_hash", "cccd_last4", "staff", "time"]
@@ -351,10 +351,46 @@ class SheetsStore:
         return out
 
 
+class ScriptStore:
+    """Lưu vào Google Sheet qua Google Apps Script (cách đơn giản, không cần Google Cloud)."""
+    kind = "script"
+    error = ""
+
+    def __init__(self):
+        self.url = get_secret("SHEET_WEBHOOK_URL")
+        self.token = get_secret("SHEET_TOKEN")
+
+    def _call(self, **payload):
+        import requests
+        r = requests.post(self.url, json={"token": self.token, **payload}, timeout=30)
+        r.raise_for_status()
+        data = r.json()
+        if isinstance(data, dict) and data.get("error"):
+            raise RuntimeError(data["error"])
+        return data
+
+    def add(self, month, h, last4, staff, ts):
+        d = self._call(action="add", month=month, hash=h, last4=last4, staff=staff, time=ts)
+        return bool(d["added"]), d["owner"]
+
+    def rows(self):
+        return self._call(action="rows")["rows"]
+
+    def add_adjust(self, month, staff, delta, reason, ts):
+        self._call(action="add_adjust", month=month, staff=staff, delta=int(delta), reason=reason, time=ts)
+
+    def adjusts(self):
+        return self._call(action="adjusts")["rows"]
+
+
 @st.cache_resource(show_spinner=False)
 def get_store():
     err = ""
     try:
+        if get_secret("SHEET_WEBHOOK_URL"):
+            store = ScriptStore()
+            store.rows()  # kiểm tra kết nối ngay
+            return store
         if get_secret("GSHEET_ID") and "gcp_service_account" in st.secrets:
             return SheetsStore()
     except Exception as e:  # noqa
@@ -366,6 +402,9 @@ def get_store():
 
 def ghi_nhan_app(cccd: str, staff: str):
     """1 CCCD = 1 APP trong tháng (người gửi đầu tiên được tính). Chỉ lưu mã băm + 4 số cuối."""
+    if not staff.strip():
+        st.info("Chưa tính APP vì chưa chọn nhân viên.")
+        return
     if len(cccd) != 12:
         st.warning("⚠️ Chưa tính APP: không có số CCCD hợp lệ (12 số). "
                    "Lần sau hãy tải ảnh CCCD hoặc nhập số CCCD ở mục 1.")
@@ -478,7 +517,7 @@ else:
 st.subheader("TEAM MASTER 6 - CỔNG NHẬP HỒ SƠ ONLINE")
 
 st.write("### 1. Thông tin bổ sung")
-st.write("👤 **Nhân viên (NV):**")
+st.write("👤 **Nhân viên (NV)** (không bắt buộc, cần chọn để được tính APP):")
 if hasattr(st, "pills"):
     nv_chon = st.pills("Chọn nhân viên", NHAN_VIEN, selection_mode="single",
                        label_visibility="collapsed", key="nv_pills")
@@ -495,8 +534,6 @@ dia_chi_nhap = ""
 if not song_ho_khau:
     dia_chi_nhap = st.text_input("📍 Địa chỉ hiện tại của khách:",
                                  placeholder="Số nhà, thôn/phố, xã/phường, tỉnh/thành")
-ten_kh_nhap = st.text_input("Họ tên khách hàng (để trống nếu có ảnh CCCD/VNEID để AI tự đọc):")
-cccd_nhap = st.text_input("Số CCCD (chỉ cần nhập nếu không tải ảnh CCCD/VNEID; dùng để tính APP):")
 c1, c2 = st.columns(2)
 sdt_tc = c1.text_input("SĐT Tham chiếu")
 nhu_cau = c2.text_input("Nhu cầu vay")
@@ -525,25 +562,37 @@ def pdf_filename(muc: str, ho_ten: str) -> str:
 
 
 
-def rename_box(muc: str):
-    """Ô đổi tên file (luôn hiển thị) + xem trước tên file sẽ gửi."""
-    ten_tuy_chinh[muc] = st.text_input(
-        "✏️ Đổi tên file (bỏ trống = tên mặc định)", key=f"ten_{muc}", placeholder=muc_label(muc))
-    st.caption("📎 Tên file gửi đi: " + pdf_filename(muc, ten_kh_nhap.strip() or "TenKhach"))
+def muc_header(muc: str, title: str):
+    """Đầu mỗi mục: nút ✏️ bấm vào để sửa tên file PDF của mục đó."""
+    key = f"ten_{muc}"
+    ten_tuy_chinh[muc] = st.session_state.get(key, "")
+    c1, c2 = st.columns([1, 9])
+    box = c1.popover("✏️") if hasattr(c1, "popover") else c1.expander("✏️")
+    with box:
+        st.text_input("Tên file (bỏ trống = tên mặc định)", key=key, placeholder=muc_label(muc))
+        st.caption("📎 " + pdf_filename(muc, "TenKhach"))
+    ten = st.session_state.get(key, "").strip()
+    c2.markdown(f"**{title}**" + (f"  →  *{ten}*" if ten else ""))
 
 
-cty = st.file_uploader("🏢 8. Thông tin công ty (trang tra cứu thuế: tên + MST + Địa chỉ Thuế)",
-                       type=["png", "jpg", "jpeg"], accept_multiple_files=False, key="cty")
+muc_header(MUC_CONG_TY, "🏢 8. Thông tin công ty (trang tra cứu thuế: tên + MST + Địa chỉ Thuế)")
+cty = st.file_uploader("Ảnh công ty", type=["png", "jpg", "jpeg"], accept_multiple_files=False,
+                       key="cty", label_visibility="collapsed")
 file_storage[MUC_CONG_TY] = [cty] if cty else []
-rename_box(MUC_CONG_TY)
 for muc in DANH_MUC:
+    muc_header(muc, muc)
     file_storage[muc] = st.file_uploader(
         f"Tải lên hoặc chụp ảnh cho: {muc}", type=["png", "jpg", "jpeg"],
-        accept_multiple_files=True, key=muc) or []
-    rename_box(muc)
+        accept_multiple_files=True, key=muc, label_visibility="collapsed") or []
 
 ghi_chu = st.text_area("📝 Ghi chú gửi kèm trong mail (tuỳ chọn):", key="ghi_chu", height=110,
-                       placeholder="Ví dụ: khách đẹp")
+                       placeholder="Ví dụ: khách cần giải ngân gấp, đã gọi xác nhận lúc 10h...")
+
+cb_chua_vay = st.checkbox("KH chưa vay - XN = SĐT NV", key="cb_chua_vay")
+cb_da_tung = st.checkbox("KH đã từng lên HS - XN = SĐT NV", key="cb_da_tung")
+cb_xn_khach = st.checkbox("XN = SĐT khách", key="cb_xn_khach")
+if cb_chua_vay and cb_da_tung:
+    st.warning("⚠️ Bạn đang chọn cả 'KH chưa vay' và 'KH đã từng lên HS': kiểm tra lại, thường chỉ chọn 1.")
 
 run = st.button("🚀 TRÍCH XUẤT & GỬI MAIL")
 
@@ -559,8 +608,15 @@ def do_send(text: str, ho_ten: str, cccd: str = "", nv: str = ""):
                 attachments.append((pdf_filename(muc, ho_ten), pdf, "pdf"))
         attachments.append((f"{safe_name(ho_ten)}_ThongTin.txt", text.encode("utf-8"), "plain"))
         try:
-            body = text
-            if ghi_chu.strip():  # ghi chú chỉ nằm trong nội dung mail, file .txt giữ nguyên mẫu
+            body = text  # file .txt giữ nguyên mẫu; phần dưới chỉ nằm trong nội dung mail
+            xac_nhan = [t for ok, t in (
+                (cb_chua_vay, "KH chưa vay - XN = SĐT NV"),
+                (cb_da_tung, "KH đã từng lên HS - XN = SĐT NV"),
+                (cb_xn_khach, "XN = SĐT khách")) if ok]
+            if xac_nhan:
+                body += "\n\n========================\nXÁC NHẬN:\n========================\n" \
+                        + "\n".join("- " + t for t in xac_nhan)
+            if ghi_chu.strip():
                 body += "\n\n========================\nGHI CHÚ:\n========================\n" + ghi_chu.strip()
             send_mail(f"Hồ sơ {ho_ten}", body, attachments)
         except Exception as e:
@@ -575,14 +631,8 @@ if run:
     ai_files = [f for m in MUC_AI for f in file_storage[m]][:6]
     if not any(file_storage.values()):
         st.warning("⚠️ Vui lòng tải lên ít nhất 1 ảnh hồ sơ.")
-    elif not ten_nv.strip():
-        st.warning("⚠️ Vui lòng chọn hoặc nhập tên nhân viên (NV).")
-    elif not ai_files and not ten_kh_nhap.strip():
-        st.warning("⚠️ Không có ảnh CCCD/VNEID để AI đọc: vui lòng nhập họ tên khách hàng.")
     elif ai_files and not api_key:
         st.error("Chưa có Gemini API Key (đặt GEMINI_API_KEY trong Secrets hoặc nhập ở thanh bên).")
-    elif ai_files and not song_ho_khau and not dia_chi_nhap.strip():
-        st.warning("⚠️ Khách không sống tại hộ khẩu: vui lòng nhập địa chỉ hiện tại.")
     else:
         hs = HoSo()
         if ai_files:
@@ -606,7 +656,7 @@ if run:
                 st.warning("Không đọc được Nơi thường trú từ ảnh VNeID: kiểm tra đã tải ảnh VNeID (mục 5) chưa.")
         else:
             st.info("Không có ảnh CCCD/VNEID: chỉ gửi các file PDF kèm thông tin nhập tay.")
-        ho_ten = ten_kh_nhap.strip() or hs.ho_ten or "KhachHang"
+        ho_ten = hs.ho_ten or "KhachHang"
         if song_ho_khau:  # sống tại hộ khẩu: địa chỉ hiện tại = địa chỉ hộ khẩu
             dia_chi_ht = hs.dia_chi_ho_khau or hs.dia_chi_hien_tai
         else:
@@ -618,7 +668,7 @@ if run:
             dia_chi_ho_khau=hs.dia_chi_ho_khau, ten_cong_ty=hs.ten_cong_ty,
             mst_cong_ty=hs.mst_cong_ty, dia_chi_cong_ty=hs.dia_chi_cong_ty,
             sdt_tham_chieu=sdt_tc, thu_nhap_luong=luong, nhu_cau_vay=nhu_cau, ten_nv=ten_nv)
-        cccd = cccd_digits(cccd_nhap) or cccd_digits(hs.so_cccd)
+        cccd = cccd_digits(hs.so_cccd)
         st.session_state["draft"] = {"text": text, "ho_ten": ho_ten, "cccd": cccd, "nv": ten_nv, "id": time.time()}
         send_now = auto_send
 
